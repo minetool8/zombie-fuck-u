@@ -347,7 +347,7 @@ public final class CorpseInfo {
     public static Lying measure(Entity corpse, Object body, double groundY, float restYaw) {
         try {
             if (body != null && init() && initLying()) {
-                Quaternionf yq = (Quaternionf) yawRot.invoke(null, 180.0F - restYaw);   // how CorpseEntity itself builds an upright body
+                Quaternionf yq = (Quaternionf) yawRot.invoke(null, restYaw);
                 Object standing = ctor.newInstance(body, new Vec3(corpse.getX(), groundY + 0.98, corpse.getZ()), yq, Vec3.ZERO, 0.0, false);
                 Object stMap = transforms.invoke(standing);
                 Map<String, Object> ref = byName(stMap);
@@ -399,6 +399,11 @@ public final class CorpseInfo {
         Lying out = new Lying();
         out.down = frA.y < 0.0F;
         out.roll = (float) Math.max(-90.0, Math.min(90.0, -Math.toDegrees(Math.atan2(sdA.y, Math.abs(frA.y)))));
+        float[] proven = lying(corpse, body, groundY, restYaw);   // the original, tested measurement from the positions of the parts
+        if (proven != null) {
+            out.down = proven[0] > 0.5F;
+            out.roll = proven[1];
+        }
         out.yaw = restYaw;
         // turn the zombie so that its body lies along its own axis: head to the back when on the back, to the front when face down
         if (Math.hypot(lg.x, lg.z) > 0.35) {
@@ -424,8 +429,7 @@ public final class CorpseInfo {
         float[] eh = eulerZXY(rm);
         org.joml.Vector3f hdR = toRig.apply(dirOf(sn, refQ, "HEAD", up));
         float headPitch = (float) Math.toDegrees(Math.atan2(hdR.z, hdR.y));
-        float headYaw = Math.max(-80.0F, Math.min(80.0F, eh[1])), headRoll = Math.max(-80.0F, Math.min(80.0F, eh[2]));
-        if (Math.abs(eh[0] - headPitch) > 25.0F) { headYaw = 0.0F; headRoll = 0.0F; }   // a different branch of the decomposition: leave the head straight
+        float headYaw = 0.0F, headRoll = 0.0F;   // (turn/tilt of the head not read: its reference frame is unverified)   // a different branch of the decomposition: leave the head straight
 
         float[] l = {
                 (float) Math.toDegrees(Math.atan2(lgR.z, lgR.y)), headPitch,
