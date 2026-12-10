@@ -374,23 +374,42 @@ public final class CorpseInfo {
         return out;
     }
 
+    private static boolean fail(String why) {
+        ZombieAIMod.LOGGER.error("[undread] ragdoll pose read failed: {}", why);
+        return false;
+    }
+
     private static Lying fromSnapshot(Entity corpse, Object body, double groundY, float restYaw, Snap sn, Map<String, Object> ref)
             throws ReflectiveOperationException {
-        String[] need = {"HEAD", "TORSO", "RIGHT_ARM", "LEFT_ARM", "RIGHT_LEG", "LEFT_LEG"};
+        // A body that has been shot to pieces may be missing a limb (no segment for it): whatever is there is read, a missing limb
+        // is simply left tidy. Only the torso and the head are indispensable.
+        String[] all = {"HEAD", "TORSO", "RIGHT_ARM", "LEFT_ARM", "RIGHT_LEG", "LEFT_LEG"};
         Map<String, Quaternionf> refQ = new java.util.HashMap<>();
-        for (String n : need) {
-            if (ref.get(n) == null || sn.rot.get(n) == null) return null;
+        StringBuilder missing = new StringBuilder();
+        for (String n : all) {
+            if (ref.get(n) == null || sn.rot.get(n) == null) { missing.append(n).append(' '); continue; }
             refQ.put(n, new Quaternionf((Quaternionf) lyRot.invoke(ref.get(n))));
         }
+        if (!refQ.containsKey("TORSO") || !refQ.containsKey("HEAD")) {
+            fail("torso or head missing (source " + sn.source + ", missing: " + missing + ", standing parts " + ref.keySet() + ", read parts " + sn.rot.keySet() + ")");
+            return null;
+        }
+        if (missing.length() > 0) ZombieAIMod.LOGGER.info("[undread] limbs missing from the ragdoll (left tidy): {}", missing);
+        final boolean hRA = refQ.containsKey("RIGHT_ARM"), hLA = refQ.containsKey("LEFT_ARM"), hRL = refQ.containsKey("RIGHT_LEG"), hLL = refQ.containsKey("LEFT_LEG");
         org.joml.Vector3f up = new org.joml.Vector3f(0.0F, 1.0F, 0.0F), dn = new org.joml.Vector3f(0.0F, -1.0F, 0.0F);
 
-        // the standing body's own side / front directions (PixelGore's body may be mirrored: checked against where the zombie looks)
-        Vec3 rA = (Vec3) lyTrans.invoke(ref.get("RIGHT_ARM")), lA = (Vec3) lyTrans.invoke(ref.get("LEFT_ARM"));
-        double h = handedness(body, groundY, restYaw, corpse.position());
-        Vec3 sdv = lA.subtract(rA).scale(h);
-        if (sdv.lengthSqr() < 1.0E-6) return null;
+        // the standing body's own side / front directions, from the arms (or the legs when the arms are gone); PixelGore's body may
+        // be mirrored: checked against where the zombie looks
+        Vec3 sdv;
+        if (hRA && hLA) sdv = ((Vec3) lyTrans.invoke(ref.get("LEFT_ARM"))).subtract((Vec3) lyTrans.invoke(ref.get("RIGHT_ARM")));
+        else if (hRL && hLL) sdv = ((Vec3) lyTrans.invoke(ref.get("LEFT_LEG"))).subtract((Vec3) lyTrans.invoke(ref.get("RIGHT_LEG")));
+        else { fail("no pair of arms or legs to tell left from right (missing: " + missing + ")"); return null; }
+        sdv = new Vec3(sdv.x, 0.0, sdv.z);
+        if (sdv.lengthSqr() < 1.0E-6) { fail("left/right directions of the standing body are degenerate"); return null; }
         sdv = sdv.normalize();
         Vec3 frv = sdv.cross(new Vec3(0, 1, 0)).normalize();
+        double yrs = Math.toRadians(restYaw);
+        if (frv.x * -Math.sin(yrs) + frv.z * Math.cos(yrs) < 0.0) { sdv = sdv.scale(-1.0); frv = frv.scale(-1.0); }   // where a zombie of this yaw looks
         org.joml.Vector3f sdS = new org.joml.Vector3f((float) sdv.x, (float) sdv.y, (float) sdv.z);
         org.joml.Vector3f frS = new org.joml.Vector3f((float) frv.x, (float) frv.y, (float) frv.z);
 
@@ -399,7 +418,7 @@ public final class CorpseInfo {
         Lying out = new Lying();
         out.down = frA.y < 0.0F;
         out.roll = (float) Math.max(-90.0, Math.min(90.0, -Math.toDegrees(Math.atan2(sdA.y, Math.abs(frA.y)))));
-        float[] proven = lying(corpse, body, groundY, restYaw);   // the original, tested measurement from the positions of the parts
+        float[] proven = hRA && hLA && hRL && hLL ? lying(corpse, body, groundY, restYaw) : null;   // the original measurement from the positions of the parts (needs all of them)
         if (proven != null) {
             out.down = proven[0] > 0.5F;
             out.roll = proven[1];
@@ -415,12 +434,22 @@ public final class CorpseInfo {
         java.util.function.Function<org.joml.Vector3f, org.joml.Vector3f> toRig = v ->
                 new org.joml.Vector3f((float) (v.x * rx + v.z * rz), v.y, (float) (v.x * bx + v.z * bz));
         org.joml.Vector3f lgR = toRig.apply(lg);
-        float[] aR = swing(toRig.apply(dirOf(sn, refQ, "RIGHT_ARM", dn)), false), aL = swing(toRig.apply(dirOf(sn, refQ, "LEFT_ARM", dn)), false);
-        float[] lR = swing(toRig.apply(dirOf(sn, refQ, "RIGHT_LEG", dn))), lL = swing(toRig.apply(dirOf(sn, refQ, "LEFT_LEG", dn)));
+        float[] aR = hRA ? swing(toRig.apply(dirOf(sn, refQ, "RIGHT_ARM", dn)), false) : new float[]{0.0F, 0.0F};
+        float[] aL = hLA ? swing(toRig.apply(dirOf(sn, refQ, "LEFT_ARM", dn)), false) : new float[]{0.0F, 0.0F};
+        float tl = (float) Math.toDegrees(Math.atan2(lgR.z, lgR.y));
+        float[] lR = hRL ? swing(toRig.apply(dirOf(sn, refQ, "RIGHT_LEG", dn))) : null, lL = hLL ? swing(toRig.apply(dirOf(sn, refQ, "LEFT_LEG", dn))) : null;
+        if (lR == null) lR = lL != null ? new float[]{lL[0], 7.0F} : new float[]{Math.signum(tl) * 90.0F, 7.0F};
+        if (lL == null) lL = new float[]{lR[0], -7.0F};
 
         // the head: how it is turned about the neck, relative to the zombie's own axes (rotation of the head, in the rig's frame)
-        Quaternionf qrel = new Quaternionf(sn.rot.get("HEAD")).mul(new Quaternionf(refQ.get("HEAD")).invert());
-        org.joml.Vector3f[] axis = {new org.joml.Vector3f((float) rx, 0.0F, (float) rz), new org.joml.Vector3f(0.0F, 1.0F, 0.0F), new org.joml.Vector3f((float) bx, 0.0F, (float) bz)};
+        // How the head is turned on the neck: its own rotation relative to the torso's, in the axes of the standing body. The turn about
+        // the neck (yaw) does not depend on the way the standing body is oriented, so it is read; the tilt sideways is not (its sign does).
+        Quaternionf dt = new Quaternionf(sn.rot.get("TORSO")).mul(new Quaternionf(refQ.get("TORSO")).invert());
+        Quaternionf dh = new Quaternionf(sn.rot.get("HEAD")).mul(new Quaternionf(refQ.get("HEAD")).invert());
+        Quaternionf qrel = new Quaternionf(dt).invert().mul(dh);
+        double ys = Math.toRadians(restYaw);
+        org.joml.Vector3f[] axis = {new org.joml.Vector3f((float) -Math.cos(ys), 0.0F, (float) -Math.sin(ys)), new org.joml.Vector3f(0.0F, 1.0F, 0.0F),
+                new org.joml.Vector3f((float) Math.sin(ys), 0.0F, (float) -Math.cos(ys))};
         float[][] rm = new float[3][3];
         for (int j = 0; j < 3; j++) {
             org.joml.Vector3f v = qrel.transform(new org.joml.Vector3f(axis[j]));
@@ -429,7 +458,7 @@ public final class CorpseInfo {
         float[] eh = eulerZXY(rm);
         org.joml.Vector3f hdR = toRig.apply(dirOf(sn, refQ, "HEAD", up));
         float headPitch = (float) Math.toDegrees(Math.atan2(hdR.z, hdR.y));
-        float headYaw = 0.0F, headRoll = 0.0F;   // (turn/tilt of the head not read: its reference frame is unverified)   // a different branch of the decomposition: leave the head straight
+        float headYaw = Math.max(-80.0F, Math.min(80.0F, eh[1])), headRoll = 0.0F;   // a different branch of the decomposition: leave the head straight
 
         float[] l = {
                 (float) Math.toDegrees(Math.atan2(lgR.z, lgR.y)), headPitch,
