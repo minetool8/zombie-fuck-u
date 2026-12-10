@@ -379,107 +379,113 @@ public final class CorpseInfo {
         return false;
     }
 
+    private static Vec3 mid(Map<String, Vec3> p, String a, String b) {
+        Vec3 x = p.get(a), y = p.get(b);
+        if (x != null && y != null) return x.add(y).scale(0.5);
+        return x != null ? x : y;
+    }
+
+    private static org.joml.Vector3f f3(Vec3 v) { return new org.joml.Vector3f((float) v.x, (float) v.y, (float) v.z); }
+
+    /** The body's own axes from the positions of its parts alone: up (legs -> head), side (left arm - right arm), front. No reference pose is needed. */
+    private static Vec3[] axes(Map<String, Vec3> p, double handed) {
+        Vec3 bottom = mid(p, "RIGHT_LEG", "LEFT_LEG");
+        Vec3 top = p.get("HEAD") != null ? p.get("HEAD") : p.get("TORSO");
+        if (bottom == null || top == null || top.subtract(bottom).lengthSqr() < 1.0E-4) {
+            if (p.get("HEAD") != null && p.get("TORSO") != null) { bottom = p.get("TORSO"); top = p.get("HEAD"); } else return null;
+        }
+        Vec3 up = top.subtract(bottom).normalize();
+        Vec3 sd = null;
+        if (p.get("RIGHT_ARM") != null && p.get("LEFT_ARM") != null) sd = p.get("LEFT_ARM").subtract(p.get("RIGHT_ARM"));
+        else if (p.get("RIGHT_LEG") != null && p.get("LEFT_LEG") != null) sd = p.get("LEFT_LEG").subtract(p.get("RIGHT_LEG"));
+        if (sd == null) return null;
+        sd = sd.scale(handed);
+        sd = sd.subtract(up.scale(sd.dot(up)));
+        if (sd.lengthSqr() < 1.0E-6) return null;
+        sd = sd.normalize();
+        return new Vec3[]{sd, up, sd.cross(up).normalize()};   // side, up, front
+    }
+
+    private static Vec3 local(Vec3[] ax, Vec3 v) { return new Vec3(v.dot(ax[0]), v.dot(ax[1]), v.dot(ax[2])); }
+
+    private static Vec3 world(Vec3[] ax, Vec3 l) { return ax[0].scale(l.x).add(ax[1].scale(l.y)).add(ax[2].scale(l.z)); }
+
+    /**
+     * Reads the pose from where the parts ARE (positions only, no reference body, no rotation conventions). Parts that are gone
+     * (shot off: PixelGore builds no segment for an empty part) are left tidy; only the torso has to be there.
+     */
     private static Lying fromSnapshot(Entity corpse, Object body, double groundY, float restYaw, Snap sn, Map<String, Object> ref)
             throws ReflectiveOperationException {
-        // A body that has been shot to pieces may be missing a limb (no segment for it): whatever is there is read, a missing limb
-        // is simply left tidy. Only the torso and the head are indispensable.
         String[] all = {"HEAD", "TORSO", "RIGHT_ARM", "LEFT_ARM", "RIGHT_LEG", "LEFT_LEG"};
-        Map<String, Quaternionf> refQ = new java.util.HashMap<>();
+        Map<String, Vec3> ps = new java.util.HashMap<>(), pa = new java.util.HashMap<>();
         StringBuilder missing = new StringBuilder();
         for (String n : all) {
-            if (ref.get(n) == null || sn.rot.get(n) == null) { missing.append(n).append(' '); continue; }
-            refQ.put(n, new Quaternionf((Quaternionf) lyRot.invoke(ref.get(n))));
+            if (ref.get(n) != null && sn.pos.get(n) != null) { ps.put(n, (Vec3) lyTrans.invoke(ref.get(n))); pa.put(n, sn.pos.get(n)); }
+            else missing.append(n).append(' ');
         }
-        if (!refQ.containsKey("TORSO") || !refQ.containsKey("HEAD")) {
-            fail("torso or head missing (source " + sn.source + ", missing: " + missing + ", standing parts " + ref.keySet() + ", read parts " + sn.rot.keySet() + ")");
-            return null;
-        }
-        if (missing.length() > 0) ZombieAIMod.LOGGER.info("[undread] limbs missing from the ragdoll (left tidy): {}", missing);
-        final boolean hRA = refQ.containsKey("RIGHT_ARM"), hLA = refQ.containsKey("LEFT_ARM"), hRL = refQ.containsKey("RIGHT_LEG"), hLL = refQ.containsKey("LEFT_LEG");
-        org.joml.Vector3f up = new org.joml.Vector3f(0.0F, 1.0F, 0.0F), dn = new org.joml.Vector3f(0.0F, -1.0F, 0.0F);
+        if (ps.get("TORSO") == null) { fail("no torso (source " + sn.source + ", read parts " + sn.pos.keySet() + ")"); return null; }
+        if (missing.length() > 0) ZombieAIMod.LOGGER.info("[undread] parts missing from the ragdoll (left tidy): {}", missing);
 
-        // the standing body's own side / front directions, from the arms (or the legs when the arms are gone); PixelGore's body may
-        // be mirrored: checked against where the zombie looks
-        Vec3 sdv;
-        if (hRA && hLA) sdv = ((Vec3) lyTrans.invoke(ref.get("LEFT_ARM"))).subtract((Vec3) lyTrans.invoke(ref.get("RIGHT_ARM")));
-        else if (hRL && hLL) sdv = ((Vec3) lyTrans.invoke(ref.get("LEFT_LEG"))).subtract((Vec3) lyTrans.invoke(ref.get("RIGHT_LEG")));
-        else { fail("no pair of arms or legs to tell left from right (missing: " + missing + ")"); return null; }
-        sdv = new Vec3(sdv.x, 0.0, sdv.z);
-        if (sdv.lengthSqr() < 1.0E-6) { fail("left/right directions of the standing body are degenerate"); return null; }
-        sdv = sdv.normalize();
-        Vec3 frv = sdv.cross(new Vec3(0, 1, 0)).normalize();
+        // left / right: PixelGore's body may be mirrored; settle it against where a zombie of this yaw looks (standing body, upright)
+        Vec3[] axS = axes(ps, 1.0), axA;
+        if (axS == null) { fail("cannot find the body axes of the standing body (parts " + ps.keySet() + ")"); return null; }
         double yrs = Math.toRadians(restYaw);
-        if (frv.x * -Math.sin(yrs) + frv.z * Math.cos(yrs) < 0.0) { sdv = sdv.scale(-1.0); frv = frv.scale(-1.0); }   // where a zombie of this yaw looks
-        org.joml.Vector3f sdS = new org.joml.Vector3f((float) sdv.x, (float) sdv.y, (float) sdv.z);
-        org.joml.Vector3f frS = new org.joml.Vector3f((float) frv.x, (float) frv.y, (float) frv.z);
+        double handed = 1.0;
+        if (Math.abs(axS[1].y) > 0.5) handed = axS[2].x * -Math.sin(yrs) + axS[2].z * Math.cos(yrs) < 0.0 ? -1.0 : 1.0;
+        axS = axes(ps, handed);
+        axA = axes(pa, handed);
+        if (axS == null || axA == null) { fail("cannot find the body axes of the lying body (parts " + pa.keySet() + ")"); return null; }
+        if (axS[1].y < 0.5) ZombieAIMod.LOGGER.warn("[undread] the reference body is not upright (up y = {}): left/right unverified", axS[1].y);
 
-        org.joml.Vector3f lg = dirOf(sn, refQ, "TORSO", up);   // from the hips to the neck
-        org.joml.Vector3f frA = dirOf(sn, refQ, "TORSO", frS), sdA = dirOf(sn, refQ, "TORSO", sdS);
         Lying out = new Lying();
-        out.down = frA.y < 0.0F;
+        Vec3 frA = axA[2], sdA = axA[0], lg = axA[1];
+        out.down = frA.y < 0.0;
         out.roll = (float) Math.max(-90.0, Math.min(90.0, -Math.toDegrees(Math.atan2(sdA.y, Math.abs(frA.y)))));
-        float[] proven = hRA && hLA && hRL && hLL ? lying(corpse, body, groundY, restYaw) : null;   // the original measurement from the positions of the parts (needs all of them)
-        if (proven != null) {
-            out.down = proven[0] > 0.5F;
-            out.roll = proven[1];
-        }
         out.yaw = restYaw;
-        // turn the zombie so that its body lies along its own axis: head to the back when on the back, to the front when face down
-        if (Math.hypot(lg.x, lg.z) > 0.35) {
-            out.yaw = (float) Math.toDegrees(out.down ? Math.atan2(-lg.x, lg.z) : Math.atan2(lg.x, -lg.z));
-        }
+        if (Math.hypot(lg.x, lg.z) > 0.35) out.yaw = (float) Math.toDegrees(out.down ? Math.atan2(-lg.x, lg.z) : Math.atan2(lg.x, -lg.z));
         double yr = Math.toRadians(out.yaw);
-        double rx = -Math.cos(yr), rz = -Math.sin(yr);   // the zombie's right
-        double bx = Math.sin(yr), bz = -Math.cos(yr);    // its back
-        java.util.function.Function<org.joml.Vector3f, org.joml.Vector3f> toRig = v ->
-                new org.joml.Vector3f((float) (v.x * rx + v.z * rz), v.y, (float) (v.x * bx + v.z * bz));
-        org.joml.Vector3f lgR = toRig.apply(lg);
-        float[] aR = hRA ? swing(toRig.apply(dirOf(sn, refQ, "RIGHT_ARM", dn)), false) : new float[]{0.0F, 0.0F};
-        float[] aL = hLA ? swing(toRig.apply(dirOf(sn, refQ, "LEFT_ARM", dn)), false) : new float[]{0.0F, 0.0F};
-        float tl = (float) Math.toDegrees(Math.atan2(lgR.z, lgR.y));
-        float[] lR = hRL ? swing(toRig.apply(dirOf(sn, refQ, "RIGHT_LEG", dn))) : null, lL = hLL ? swing(toRig.apply(dirOf(sn, refQ, "LEFT_LEG", dn))) : null;
-        if (lR == null) lR = lL != null ? new float[]{lL[0], 7.0F} : new float[]{Math.signum(tl) * 90.0F, 7.0F};
-        if (lL == null) lL = new float[]{lR[0], -7.0F};
+        double rx = -Math.cos(yr), rz = -Math.sin(yr), bx = Math.sin(yr), bz = -Math.cos(yr);
+        java.util.function.Function<Vec3, org.joml.Vector3f> toRig = v -> new org.joml.Vector3f((float) (v.x * rx + v.z * rz), (float) v.y, (float) (v.x * bx + v.z * bz));
 
-        // the head: how it is turned about the neck, relative to the zombie's own axes (rotation of the head, in the rig's frame)
-        // How the head is turned on the neck: its own rotation relative to the torso's, in the axes of the standing body. The turn about
-        // the neck (yaw) does not depend on the way the standing body is oriented, so it is read; the tilt sideways is not (its sign does).
-        Quaternionf dt = new Quaternionf(sn.rot.get("TORSO")).mul(new Quaternionf(refQ.get("TORSO")).invert());
-        Quaternionf dh = new Quaternionf(sn.rot.get("HEAD")).mul(new Quaternionf(refQ.get("HEAD")).invert());
-        Quaternionf qrel = new Quaternionf(dt).invert().mul(dh);
-        double ys = Math.toRadians(restYaw);
-        org.joml.Vector3f[] axis = {new org.joml.Vector3f((float) -Math.cos(ys), 0.0F, (float) -Math.sin(ys)), new org.joml.Vector3f(0.0F, 1.0F, 0.0F),
-                new org.joml.Vector3f((float) Math.sin(ys), 0.0F, (float) -Math.cos(ys))};
-        float[][] rm = new float[3][3];
-        for (int j = 0; j < 3; j++) {
-            org.joml.Vector3f v = qrel.transform(new org.joml.Vector3f(axis[j]));
-            for (int i = 0; i < 3; i++) rm[i][j] = axis[i].dot(v);
+        // every limb: where its centre is relative to the torso, in the body's own axes, against where it is when standing; the
+        // joint it hangs from is half a limb along its standing direction (arms, legs hang down; the head stands on the neck)
+        Vec3 ts = ps.get("TORSO"), ta = pa.get("TORSO");
+        float[] l = new float[ProcPose.LIMB_VALUES];
+        l[0] = (float) Math.toDegrees(Math.atan2(toRig.apply(lg).z, toRig.apply(lg).y));
+        float[][] limb = new float[6][];
+        String[] names = {"HEAD", null, "RIGHT_ARM", "LEFT_ARM", "RIGHT_LEG", "LEFT_LEG"};
+        StringBuilder dbg = new StringBuilder();
+        for (int i = 0; i < 6; i++) {
+            String n = names[i];
+            if (n == null || ps.get(n) == null) continue;
+            Vec3 cs = local(axS, ps.get(n).subtract(ts));
+            Vec3 ca = local(axA, pa.get(n).subtract(ta));
+            Vec3 joint = n.equals("HEAD") ? cs.add(0.0, -0.25, 0.0) : cs.add(0.0, 0.375, 0.0);
+            Vec3 d = ca.subtract(joint);
+            dbg.append(n).append(" standing local ").append(String.format("(%.2f %.2f %.2f)", cs.x, cs.y, cs.z)).append("; ");
+            if (d.lengthSqr() < 0.0036) continue;   // on top of its joint: nothing to read
+            org.joml.Vector3f r = toRig.apply(world(axA, d.normalize()));
+            if (n.equals("HEAD")) limb[0] = new float[]{(float) Math.toDegrees(Math.atan2(r.z, r.y))};
+            else if (n.endsWith("_ARM")) limb[i] = swing(r, false);
+            else limb[i] = swing(r);
         }
-        float[] eh = eulerZXY(rm);
-        org.joml.Vector3f hdR = toRig.apply(dirOf(sn, refQ, "HEAD", up));
-        float headPitch = (float) Math.toDegrees(Math.atan2(hdR.z, hdR.y));
-        float headYaw = Math.max(-80.0F, Math.min(80.0F, eh[1])), headRoll = 0.0F;   // a different branch of the decomposition: leave the head straight
-
-        float[] l = {
-                (float) Math.toDegrees(Math.atan2(lgR.z, lgR.y)), headPitch,
-                aR[0], aL[0], aR[1], aL[1], lR[0], lL[0], lR[1], lL[1], headYaw, headRoll};
+        ZombieAIMod.LOGGER.info("[undread] standing reference: {}", dbg);
+        l[1] = limb[0] != null ? limb[0][0] : l[0];
+        float[] aR = limb[2] != null ? limb[2] : new float[]{0.0F, 0.0F}, aL = limb[3] != null ? limb[3] : new float[]{0.0F, 0.0F};
+        float[] lR = limb[4], lL = limb[5];
+        if (lR == null) lR = lL != null ? new float[]{lL[0], 7.0F} : new float[]{Math.signum(l[0]) * 90.0F, 7.0F};
+        if (lL == null) lL = new float[]{lR[0], -7.0F};
+        l[2] = aR[0]; l[3] = aL[0]; l[4] = aR[1]; l[5] = aL[1];
+        l[6] = lR[0]; l[7] = lL[0]; l[8] = lR[1]; l[9] = lL[1];
         for (int i = 0; i < l.length; i++) l[i] = Math.max(-178.0F, Math.min(178.0F, l[i]));
         out.limbs = l;
 
-        // the hips: the torso's position, moved back by where the hips sit on a standing torso, turned the way the torso has turned
-        if (sn.pos.get("TORSO") != null) {
-            Vec3 ts = (Vec3) lyTrans.invoke(ref.get("TORSO"));
-            Vec3 hs = new Vec3(corpse.getX(), groundY + RisePose.LEG, corpse.getZ());
-            Vec3 dd = ts.subtract(hs);
-            Quaternionf rel = new Quaternionf(sn.rot.get("TORSO")).mul(new Quaternionf(refQ.get("TORSO")).invert());
-            org.joml.Vector3f dv = rel.transform(new org.joml.Vector3f((float) dd.x, (float) dd.y, (float) dd.z));
-            Vec3 ta = sn.pos.get("TORSO");
-            out.hip = new Vec3(ta.x - dv.x, ta.y - dv.y, ta.z - dv.z);
-        }
-        ZombieAIMod.LOGGER.info("[undread] ragdoll read from {}: face {}, roll {}, torso {} head {} (yaw {} roll {}) arms {}/{} legs {}/{}, body yaw {}, hips {} (corpse at {})",
-                sn.source, out.down ? "down" : "up", Math.round(out.roll), Math.round(l[0]), Math.round(l[1]), Math.round(l[10]), Math.round(l[11]),
-                Math.round(l[2]), Math.round(l[3]), Math.round(l[6]), Math.round(l[7]), Math.round(out.yaw),
-                out.hip == null ? "unknown (corpse position used)" : String.format("%.2f %.2f %.2f", out.hip.x, out.hip.y, out.hip.z), corpse.position());
+        // the hips: where a standing body's hips are relative to its torso, carried over to the torso as it lies
+        Vec3 hs = new Vec3(corpse.getX(), groundY + RisePose.LEG, corpse.getZ());
+        out.hip = ta.add(world(axA, local(axS, hs.subtract(ts))));
+        ZombieAIMod.LOGGER.info("[undread] ragdoll read from {}: face {}, roll {}, torso {} head {} arms {}/{} legs {}/{}, body yaw {}, hips {} (corpse at {})",
+                sn.source, out.down ? "down" : "up", Math.round(out.roll), Math.round(l[0]), Math.round(l[1]), Math.round(l[2]), Math.round(l[3]),
+                Math.round(l[6]), Math.round(l[7]), Math.round(out.yaw), String.format("%.2f %.2f %.2f", out.hip.x, out.hip.y, out.hip.z), corpse.position());
         return out;
     }
 }
